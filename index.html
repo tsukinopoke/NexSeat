@@ -123,6 +123,9 @@ textarea{resize:vertical}
 .person .pname-edit{flex:1;min-width:0;font:inherit;font-weight:500;min-height:44px}
 .person .pstate{font-size:12px;color:var(--muted);flex-shrink:0;max-width:84px;text-align:right}
 .person.placed .pname{color:var(--muted)}
+.rowline{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.rowline input{flex:1;min-width:0}
+.rowline .rowno{white-space:nowrap;font-weight:700}
 .logoRow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0 10px}
 .logoRow img{height:44px;max-width:140px;object-fit:contain;border:1px solid var(--line);border-radius:8px;background:#fff;padding:2px}
 .person[draggable=true]{cursor:grab}
@@ -377,6 +380,17 @@ input[type=range]{width:100%;min-height:44px}
           <label class="field"><span>1列に並べる卓の数</span><input type="number" id="perRow" inputmode="numeric" min="1" max="30"></label>
         </div>
         <p class="preview" id="plan" aria-live="polite"></p>
+        <details class="fold" id="rowsFold">
+          <summary>列ごとに、卓の数と席数を決める（くわしく）</summary>
+          <p class="note">会場の「1列目は4卓、2列目は3卓」のように、列ごとに決められます。1列に1行ずつ、卓の席数をスペースで区切って書きます。例：<b>8 8 7 8</b> ＝ 4卓（3つ目だけ7人）。</p>
+          <div id="rowsEditor"></div>
+          <div class="row-inline">
+            <button type="button" class="btn" id="rowsAdd">＋ 列を足す</button>
+            <button type="button" class="btn" id="rowsFromAuto">自動の案を入れる</button>
+            <button type="button" class="btn ghost" id="rowsClear">自動にもどす</button>
+          </div>
+          <p class="preview" id="rowsSum" aria-live="polite"></p>
+        </details>
       </div>
 
       <details class="card fold" open>
@@ -670,7 +684,7 @@ function defaultState() {
     roster: [],            // {id, name, rank}
     rows: [],              // {id, tables:[{id, name, locked, seats:[{pid, pin}], shape, sides, w, d, rot, x, y, auto}]}
     bans: [],              // [pidA, pidB]
-    sizes: [CONFIG.defaultSeats], tableCount: null, perRow: 4,
+    sizes: [CONFIG.defaultSeats], tableCount: null, perRow: 4, layoutRows: null,
     manualCols: 4, manualSeats: CONFIG.defaultSeats,
     title: '座席表', bg: null, theme: 'light',
     venue: defaultVenue(),
@@ -762,6 +776,11 @@ function sanitize(o) {
   s.sizes = sizes.length ? sizes : [CONFIG.defaultSeats];
   s.tableCount = o.tableCount ? int(o.tableCount, 1, CONFIG.maxTables, null) : null;
   s.perRow = int(o.perRow, 1, 30, 4);
+  s.layoutRows = null;
+  if (Array.isArray(o.layoutRows)) {
+    const lr = o.layoutRows.slice(0, 30).map(r => Array.isArray(r) ? r.slice(0, 30).map(Number).filter(n => Number.isFinite(n)).map(n => Math.max(1, Math.min(CONFIG.maxSeatsPerTable, Math.round(n)))) : []).filter(r => r.length);
+    if (lr.length) s.layoutRows = lr;
+  }
   s.manualCols = int(o.manualCols, 1, 30, 4);
   s.manualSeats = int(o.manualSeats, 1, CONFIG.maxSeatsPerTable, CONFIG.defaultSeats);
   s.bg = (typeof o.bg === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.bg)) ? o.bg : null;
@@ -1034,24 +1053,34 @@ function assignPeople(pool, slots) {
   return { placed: placedList.length, leftover, bansLeft };
 }
 
+/* 列ごとの卓の席数（layoutRows）があればそれを、なければ自動の案を使います */
+function plannedRows(n) {
+  if (state.layoutRows && state.layoutRows.length) {
+    const rows = state.layoutRows.map(r => r.slice()), cap = rows.reduce((a, r) => a + r.reduce((x, y) => x + y, 0), 0);
+    return { rows, overflow: Math.max(0, n - cap), empty: Math.max(0, cap - n), manual: true };
+  }
+  const plan = planTables(n, state.sizes, state.tableCount), per = int(state.perRow, 1, 30, 4), rows = [];
+  for (let i = 0; i < plan.sizes.length; i += per) rows.push(plan.sizes.slice(i, i + per));
+  return { rows, overflow: plan.overflow, empty: plan.empty, manual: false };
+}
+function buildRowsFromPlan(pr) {
+  state.rows = []; const slots = []; let no = 0;
+  pr.rows.forEach(sizes => {
+    const row = { id: newId('r'), tables: [] };
+    sizes.forEach(sz => { const t = newTable(`卓${++no}`, sz); row.tables.push(t); slots.push({ t, free: t.seats.map((_, j) => j) }); });
+    state.rows.push(row);
+  });
+  return slots;
+}
 function buildAndAssign() {
   const n = state.roster.length;
   if (!n) { toast('先に名簿を入れてください', 'warn'); go('roster'); return; }
-  const plan = planTables(n, state.sizes, state.tableCount);
-  if (plan.overflow > 0 && !confirm(`卓の数が足りず、${plan.overflow}人は席に入りません。このまま進めますか？\n（やめる場合は「会場」で卓の数や席数を変えてください）`)) return;
+  const plan = plannedRows(n);
+  if (plan.overflow > 0 && !confirm(`席が足りず、${plan.overflow}人は席に入りません。このまま進めますか？\n（やめる場合は「会場」で卓の数や席数を変えてください）`)) return;
   if (hasWork() && !confirm('今の座席表を作り直します。固定した席やロックした卓も消えます。\n（「元に戻す」で戻せます）\nよろしいですか？')) return;
   let result;
   mutate(() => {
-    const perRow = int(state.perRow, 1, 30, 4);
-    state.rows = []; const slots = [];
-    for (let i = 0; i < plan.sizes.length; i += perRow) {
-      const row = { id: newId('r'), tables: [] };
-      plan.sizes.slice(i, i + perRow).forEach((sz, k) => {
-        const t = newTable(`卓${i + k + 1}`, sz);
-        row.tables.push(t); slots.push({ t, free: t.seats.map((_, j) => j) });
-      });
-      state.rows.push(row);
-    }
+    const slots = buildRowsFromPlan(plan);
     result = assignPeople(state.roster.slice(), slots);
   });
   afterAssignToast(result);
@@ -1561,16 +1590,46 @@ function renderVenuePanel() {
   if (document.activeElement !== pr) pr.value = state.perRow;
   if (document.activeElement !== mc) mc.value = state.manualCols;
   if (document.activeElement !== ms) ms.value = state.manualSeats;
-  renderPlan();
+  renderSizePlan();
 }
-function renderPlan() {
+function renderSizePlan() {
   const n = state.roster.length, el = $('plan');
   if (!n) { el.textContent = '名簿を入れると、必要な卓の数がここに出ます。'; return; }
-  const plan = planTables(n, state.sizes, state.tableCount);
-  const rowsN = Math.ceil(plan.sizes.length / Math.max(1, state.perRow));
-  let t = `${n}人 → ${describePlan(plan)}（空席${plan.empty}）／ ${rowsN}列`;
-  if (plan.overflow > 0) t += `\n⚠ 卓の数が足りないため、${plan.overflow}人は入りません。卓の数を増やすか、席数を大きくしてください。`;
+  const pl = plannedRows(n), all = pl.rows.flat();
+  const cnt = {}; all.forEach(x => { cnt[x] = (cnt[x] || 0) + 1; });
+  const desc = Object.keys(cnt).map(Number).sort((a, b) => b - a).map(k => `${k}人卓×${cnt[k]}`).join('、');
+  let t = `${n}人 → ${desc}（空席${pl.empty}）／ ${pl.rows.length}列${pl.manual ? '（列ごとに指定）' : ''}`;
+  if (pl.overflow > 0) t += `\n⚠ 席が足りないため、${pl.overflow}人は入りません。卓や席を増やしてください。`;
   el.textContent = t; el.style.whiteSpace = 'pre-line';
+  renderRowsEditor();
+}
+function renderRowsEditor() {
+  const box = $('rowsEditor'); if (!box) return;
+  const rows = state.layoutRows || [];
+  if (box.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') { updateRowsSum(); return; }
+  box.replaceChildren(...rows.map((r, i) => h('div', { class: 'rowline' },
+    h('span', { class: 'rowno', text: `${i + 1}列目` }),
+    h('input', { type: 'text', inputmode: 'numeric', value: r.join(' '), 'aria-label': `${i + 1}列目の卓の席数`, placeholder: '例：8 8 7 8',
+      oninput: e => setRowText(i, e.target.value, e.target) }),
+    h('span', { class: 'muted rowcnt', text: `${r.length}卓` }),
+    h('button', { type: 'button', class: 'btn sm ghost', text: '消す', 'aria-label': `${i + 1}列目を消す`, onclick: () => { state.layoutRows.splice(i, 1); if (!state.layoutRows.length) state.layoutRows = null; scheduleSave(); renderVenuePanel(); } }))));
+  updateRowsSum();
+}
+function parseRowText(txt) {
+  return String(txt).replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).split(/[^0-9]+/).filter(Boolean).map(Number).filter(n => n >= 1).slice(0, 30).map(n => Math.min(CONFIG.maxSeatsPerTable, n));
+}
+function setRowText(i, txt, inp) {
+  if (!state.layoutRows) return;
+  state.layoutRows[i] = parseRowText(txt); scheduleSave();
+  const c = inp && inp.parentNode && inp.parentNode.querySelector('.rowcnt'); if (c) c.textContent = `${state.layoutRows[i].length}卓`;
+  renderSizePlan();
+}
+function updateRowsSum() {
+  const el = $('rowsSum'); if (!el) return;
+  const rows = (state.layoutRows || []).filter(r => r.length), n = state.roster.length;
+  if (!rows.length) { el.textContent = '今は自動で決めています。列ごとに決めたいときは「＋ 列を足す」か「自動の案を入れる」を押してください。'; return; }
+  const cap = rows.reduce((a, r) => a + r.reduce((x, y) => x + y, 0), 0), tb = rows.reduce((a, r) => a + r.length, 0);
+  el.textContent = `${rows.length}列・${tb}卓・合計${cap}席${n ? `（${n}人 → ${cap >= n ? '空席' + (cap - n) : '⚠ ' + (n - cap) + '人分たりません'}）` : ''}`;
 }
 
 function renderMap() {
@@ -1669,6 +1728,9 @@ function renderStatsAndWarnings(rm) {
   if (unplaced > 0) warns.push(`まだ席が決まっていない人が${unplaced}人います（「名簿」で確認できます）`);
   findBanViolations().slice(0, 5).forEach(w => warns.push(w));
   if (state.view === 'plan') overlapWarnings().forEach(w => warns.push(w));
+  const tn = {}; state.rows.forEach(r => r.tables.forEach(t => { tn[t.name] = (tn[t.name] || 0) + 1; }));
+  const tdup = Object.keys(tn).filter(k => tn[k] > 1);
+  if (tdup.length) warns.push(`同じ名前の卓があります：${tdup.slice(0, 3).join('、')}`);
   const names = {}; state.roster.forEach(p => { names[p.name] = (names[p.name] || 0) + 1; });
   const dup = Object.keys(names).filter(k => names[k] > 1);
   if (dup.length) warns.push(`同じ名前の人がいます：${dup.slice(0, 3).join('、')}（別の人として扱います）`);
@@ -1801,18 +1863,10 @@ function loadSample() {
   mutate(() => { const v = state.venue; v.objs.push({ id: newId('o'), kind: 'entrance', label: '入口', x: 150, y: v.h - 30, w: 120, h: 24, rot: 0 }); }, { undo: false });
 }
 function buildAndAssignNoConfirm() {
-  const plan = planTables(state.roster.length, state.sizes, state.tableCount);
+  const plan = plannedRows(state.roster.length);
   let result;
   mutate(() => {
-    state.rows = []; const slots = [];
-    for (let i = 0; i < plan.sizes.length; i += state.perRow) {
-      const row = { id: newId('r'), tables: [] };
-      plan.sizes.slice(i, i + state.perRow).forEach((sz, k) => {
-        const t = newTable(`卓${i + k + 1}`, sz);
-        row.tables.push(t); slots.push({ t, free: t.seats.map((_, j) => j) });
-      });
-      state.rows.push(row);
-    }
+    const slots = buildRowsFromPlan(plan);
     result = assignPeople(state.roster.slice(), slots);
   }, { undo: false });
   toast(`サンプルを入れました（${result.placed}人・ランクと同卓禁止を反映）`, 'ok');
@@ -2395,7 +2449,13 @@ function onPlanClick(e) {
   if (sEl) {
     const [tid, i] = sEl.dataset.seat.split(':');
     if (ui.mode === 'swap') swapSeatClick(tid, +i); else openSheet(tid, +i);
-  }
+  } else if (tEl) renameTablePrompt(tEl.dataset.tid);
+}
+function renameTablePrompt(tid) {
+  const g = getTable(tid); if (!g) return;
+  const v = prompt('卓の名前を入れてください', g.t.name);
+  const nv = v == null ? '' : str(v, 20);
+  if (nv && nv !== g.t.name) { mutate(() => { g.t.name = nv; }); toast('卓の名前を直しました', 'ok'); }
 }
 function onPlanKey(e) {
   if (ui.planMode === 'edit' || (e.key !== 'Enter' && e.key !== ' ')) return;
@@ -2908,8 +2968,21 @@ $('addName').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isCo
 $('rosterSearch').addEventListener('input', e => { ui.query = e.target.value; renderRosterList(); });
 $('banAdd').addEventListener('click', addBan);
 
-$('tableCount').addEventListener('input', e => { state.tableCount = e.target.value ? int(e.target.value, 1, CONFIG.maxTables, null) : null; scheduleSave(); renderPlan(); });
-$('perRow').addEventListener('input', e => { state.perRow = int(e.target.value, 1, 30, 4); scheduleSave(); renderPlan(); });
+$('tableCount').addEventListener('input', e => { state.tableCount = e.target.value ? int(e.target.value, 1, CONFIG.maxTables, null) : null; scheduleSave(); renderSizePlan(); });
+$('rowsAdd').addEventListener('click', () => {
+  const last = (state.layoutRows && state.layoutRows.length) ? state.layoutRows[state.layoutRows.length - 1] : null;
+  state.layoutRows = (state.layoutRows || []).concat([last ? last.slice() : Array(int(state.perRow, 1, 30, 4)).fill(state.sizes[state.sizes.length - 1])]);
+  scheduleSave(); renderVenuePanel();
+});
+$('rowsFromAuto').addEventListener('click', () => {
+  const n = state.roster.length;
+  const per = int(state.perRow, 1, 30, 4), plan = n ? planTables(n, state.sizes, state.tableCount) : { sizes: Array(per).fill(state.sizes[state.sizes.length - 1]) }, rows = [];
+  for (let i = 0; i < plan.sizes.length; i += per) rows.push(plan.sizes.slice(i, i + per));
+  state.layoutRows = rows.length ? rows : null; scheduleSave(); renderVenuePanel();
+  toast('自動の案を入れました。数字を書き換えて調整できます', 'ok');
+});
+$('rowsClear').addEventListener('click', () => { state.layoutRows = null; scheduleSave(); renderVenuePanel(); });
+$('perRow').addEventListener('input', e => { state.perRow = int(e.target.value, 1, 30, 4); scheduleSave(); renderSizePlan(); });
 $('manualCols').addEventListener('input', e => { state.manualCols = int(e.target.value, 1, 30, 4); scheduleSave(); });
 $('manualSeats').addEventListener('input', e => { state.manualSeats = int(e.target.value, 1, CONFIG.maxSeatsPerTable, CONFIG.defaultSeats); scheduleSave(); });
 $('buildBtn').addEventListener('click', buildAndAssign);
@@ -2963,7 +3036,7 @@ if (window.ResizeObserver) new ResizeObserver(syncPanels).observe($('topbar'));
   try { const bd = localStorage.getItem(CONFIG.bgKey); if (bd) setBgImage(bd); } catch (e) { /* 画像がなくても動きます */ }
   renderAll();
   if (restored) { toast('前回の作業を復元しました', 'ok'); setSaveLabel('前回の作業を復元しました'); }
-  window.NexSeat = { get state() { return state; }, planTables, assignPeople, parseTable, detectNameCol, sanitize, parseLegacyCSV, migrateV4, buildAndAssign, reshuffle, findBanViolations, buildImage, ui, buildPlanImage, buildScene, tableGeom, fitText, templatePoly, rectInPoly, ensureLayout, layoutGrid, placeFree, newTable, mergeTables, splitTable, addObject, addPlanTable, setRoom, getPal, readVenue, readGeom, overlapWarnings, polyBBox, pointInPoly, textW, setBgImage, setLogo, renamePerson, relayout };
+  window.NexSeat = { get state() { return state; }, planTables, assignPeople, parseTable, detectNameCol, sanitize, parseLegacyCSV, migrateV4, buildAndAssign, reshuffle, findBanViolations, buildImage, ui, buildPlanImage, buildScene, tableGeom, fitText, templatePoly, rectInPoly, ensureLayout, layoutGrid, placeFree, newTable, mergeTables, splitTable, addObject, addPlanTable, setRoom, getPal, readVenue, readGeom, overlapWarnings, polyBBox, pointInPoly, textW, setBgImage, setLogo, plannedRows, renamePerson, relayout };
 })();
 </script>
 </body>
